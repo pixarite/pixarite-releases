@@ -1,0 +1,88 @@
+# Makes a published release the update that installed apps are offered.
+#
+# desktop.json and android.json on main are what the apps read. A release carries the file of
+# each app it holds, so publishing one app leaves the other's file alone.
+#
+#   Publish a draft release   -> its files replace the ones on main, unless they are older
+#   Run manually with a tag   -> the same for that release, older or not, to withdraw a bad one
+name: Publish update
+
+on:
+  release:
+    # Not on drafts or pre-releases.
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to offer as the update, such as desktop@v1.0.1
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-update
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        # With pipefail, unlike the default.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Take the update files from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          version="${TAG##*v}"
+          release="$RUNNER_TEMP/release.json"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/${TAG/@/%40}" > "$release"
+
+          for app in desktop android; do
+            file="$app.json"
+            if ! jq -e --arg file "$file" 'any(.assets[]; .name == $file)' "$release" > /dev/null; then
+              echo "$TAG has no $file"
+              continue
+            fi
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir "$RUNNER_TEMP" --clobber
+            new="$RUNNER_TEMP/$file"
+
+            # Every download it names is in this release, with the size and hash it gives.
+            if ! jq -e --arg version "$version" --slurpfile release "$release" \
+              --arg base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/" '
+                .version == $version and (.files | length > 0) and all(.files[];
+                  . as $wanted | any($release[0].assets[];
+                    $wanted.url == $base + .name
+                    and $wanted.size == .size
+                    and "sha256:" + $wanted.sha256 == .digest))
+              ' "$new" > /dev/null; then
+              echo "$file does not match the files of $TAG" >&2
+              exit 1
+            fi
+
+            if [ "$GITHUB_EVENT_NAME" = "release" ] && [ -f "$file" ]; then
+              current="$(jq -r .version "$file")"
+              if [ "$(printf '%s\n' "$current" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+                echo "$file stays at $current, which is newer than $version"
+                continue
+              fi
+            fi
+            cp "$new" "$file"
+            git add "$file"
+          done
+
+          if git diff --cached --quiet; then
+            echo "Nothing to change"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Offer $TAG as the update"
+          git push origin HEAD:main
